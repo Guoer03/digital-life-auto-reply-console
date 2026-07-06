@@ -365,6 +365,14 @@
 - `query`：关键字，后端应匹配 `message`、`scopeId`、`traceId`、`source`。
 - `levels`：可选，逗号分隔，例如 `INFO,WARN,ERROR`。
 
+日志字段说明：
+
+- 最小必填字段：`id`、`sequence`、`timestamp`、`level`、`message`。
+- 推荐可选字段：`source`、`scopeId`、`traceId`。前端当前不单独展示这三列，只用于搜索、过滤和排障。
+- `source`：日志来源模块，例如 `poller`、`context`、`agent`、`memory`、`policy`、`reply`、`sender`。用于定位日志来自轮询、上下文整理、agent 调用、记忆查询、策略判断、草稿处理还是消息发送。
+- `scopeId`：日志关联的会话 ID，格式同配置里的生效对象，例如 `group:9283771` 或 `private:E10428`。全局服务日志可以不返回该字段。
+- `traceId`：一次自动回复流程的链路 ID。同一条消息从拉取、整理上下文、调用 skill、生成草稿到发送或等待确认，建议使用同一个 `traceId`，方便排查一次回复为什么慢、为什么失败或为什么没有发送。
+
 响应：
 
 ```json
