@@ -13,7 +13,7 @@
 
 ## 2. 约定
 
-基础路径建议为 `/api/v1`。
+基础路径建议为 `/api`。
 
 时间字段统一使用 ISO 8601，例如 `2026-07-05T17:12:23.381Z`。
 
@@ -25,7 +25,7 @@
 
 ## 3. 首屏聚合接口
 
-### `GET /api/v1/console/bootstrap`
+### `GET /api/console/bootstrap`
 
 用途：前端页面首次加载时一次性获取配置、运行态、skill 候选项和最近日志。
 
@@ -130,11 +130,11 @@
 
 ## 4. 配置接口
 
-### `GET /api/v1/config`
+### `GET /api/config`
 
 用途：单独读取当前配置。返回结构同 `bootstrap.config`。
 
-### `PUT /api/v1/config`
+### `PUT /api/config`
 
 用途：保存配置台的所有配置项。
 
@@ -223,7 +223,7 @@
 
 ## 5. LLM 配置辅助接口
 
-### `GET /api/v1/llm/options`
+### `GET /api/llm/options`
 
 用途：提供 LLM 配置下拉候选项。前端仍允许用户手动输入 model。
 
@@ -254,7 +254,7 @@
 }
 ```
 
-### `POST /api/v1/llm/test`
+### `POST /api/llm/test`
 
 用途：配置保存前或保存后测试 LLM 连通性。这个接口不是首屏必需，但建议实现。
 
@@ -282,7 +282,7 @@
 
 ## 6. Skill 接口
 
-### `GET /api/v1/skills`
+### `GET /api/skills`
 
 用途：获取 skill 候选项，给默认 skill 和会话 skill 输入框提供 datalist。前端必须支持用户输入未出现在列表中的 skill。
 
@@ -308,7 +308,7 @@
 
 ## 7. 运行态接口
 
-### `GET /api/v1/runtime/status`
+### `GET /api/runtime/status`
 
 用途：定时或实时刷新顶部三个服务状态。返回结构同 `bootstrap.runtime`。
 
@@ -320,7 +320,7 @@
 - `paused`：服务被用户暂停。
 - `unknown`：暂时无法判断。
 
-### `PUT /api/v1/runtime/auto-reply`
+### `PUT /api/runtime/auto-reply`
 
 用途：顶部“数字生命 / 暂停/启动”主控按钮。
 
@@ -354,7 +354,7 @@
 
 ## 8. 日志接口
 
-### `GET /api/v1/logs`
+### `GET /api/logs`
 
 用途：获取实时日志窗口。默认返回最新 200 条；用户向上翻时用 `before` 加载更早日志。
 
@@ -392,7 +392,7 @@
 
 日志级别枚举：`DEBUG`、`INFO`、`SUCCESS`、`WARN`、`ERROR`。
 
-### `GET /api/v1/logs/stream`
+### `GET /api/logs/stream`
 
 用途：实时推送新日志，推荐 SSE。
 
@@ -419,7 +419,7 @@ data: {"revision":"cfg_00044"}
 
 当前右侧区域用于配置台；如果后续恢复“关注会话/自动回复内容监控”模块，建议使用以下接口，满足按群聊 ID 或私聊工号聚类展示。
 
-### `GET /api/v1/conversations`
+### `GET /api/conversations`
 
 查询参数：
 
@@ -496,13 +496,13 @@ data: {"revision":"cfg_00044"}
 
 ## 11. 前端调用流程
 
-1. 页面初始化调用 `GET /api/v1/console/bootstrap`。
+1. 页面初始化调用 `GET /api/console/bootstrap`。
 2. 渲染顶部状态、日志最近 200 条、配置台表单和 skill 候选项。
-3. 建立 `GET /api/v1/logs/stream` SSE 连接，接收 `log.created`、`runtime.changed`、`config.changed`。
-4. 用户滚动日志到顶部时调用 `GET /api/v1/logs?before=<beforeCursor>&limit=200`。
-5. 用户输入日志搜索词时调用 `GET /api/v1/logs?query=<keyword>&limit=200`，搜索结果仍按旧到新返回。
-6. 用户修改配置后前端本地标记“未保存”，点击保存调用 `PUT /api/v1/config`。
-7. 用户点击顶部暂停/启动按钮时调用 `PUT /api/v1/runtime/auto-reply`。
+3. 建立 `GET /api/logs/stream` SSE 连接，接收 `log.created`、`runtime.changed`、`config.changed`。
+4. 用户滚动日志到顶部时调用 `GET /api/logs?before=<beforeCursor>&limit=200`。
+5. 用户输入日志搜索词时调用 `GET /api/logs?query=<keyword>&limit=200`，搜索结果仍按旧到新返回。
+6. 用户修改配置后前端本地标记“未保存”，点击保存调用 `PUT /api/config`。
+7. 用户点击顶部暂停/启动按钮时调用 `PUT /api/runtime/auto-reply`。
 
 ## 12. 验收标准
 

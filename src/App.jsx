@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bot,
@@ -10,134 +10,320 @@ import {
   ShieldCheck
 } from 'lucide-react';
 
-const serviceStatuses = [
-  {
-    name: '自动回复服务',
-    status: '运行中',
-    shortStatus: '运行',
-    detail: '轮询正常，最近一次同步在刚刚',
-    tone: 'ok',
-    icon: Activity
-  },
-  {
-    name: 'WeLinkCLI',
-    status: '已认证',
-    shortStatus: '认证',
-    detail: '认证有效，建议过期前更新授权',
-    tone: 'warn',
-    icon: ShieldCheck
-  },
-  {
-    name: 'CodeAgent',
-    status: '连接正常',
-    shortStatus: '正常',
-    detail: '最近一次 skill 调用成功',
-    tone: 'ok',
-    icon: Bot
-  }
-];
-
-const routeItems = [
-  { target: '产品推进群', id: 'group:9283771', type: 'group', enabled: true, skill: '项目推进 skill' },
-  { target: '王明', id: 'private:E10428', type: 'private', enabled: true, skill: '客户跟进 skill' },
-  { target: '客户问题群', id: 'group:8821006', type: 'group', enabled: true, skill: '' },
-  { target: '赵同学', id: 'private:E08319', type: 'private', enabled: false, skill: '' },
-  { target: '研发协作群', id: 'group:7710293', type: 'group', enabled: true, skill: '技术澄清 skill' }
-];
-
-const skillOptions = [
-  '通用回复 skill',
-  '项目推进 skill',
-  '客户跟进 skill',
-  '支持问答 skill',
-  '交付沟通 skill',
-  '技术澄清 skill'
-];
-
-function generateLogs() {
-  const levels = ['INFO', 'SUCCESS', 'INFO', 'WARN', 'INFO', 'SUCCESS', 'ERROR'];
-  const messages = [
-    'fetched new messages for group:9283771',
-    'packed recent messages and memory items',
-    'skill 项目推进 returned draft',
-    'pricing and schedule phrase detected, draft requires approval',
-    'draft stored for private:E08319, not sent',
-    'sent reply to group:9283771',
-    'memory lookup timeout, retry scheduled'
-  ];
-
-  return Array.from({ length: 520 }, (_, index) => {
-    const serial = index + 1;
-    const level = levels[index % levels.length];
-    const minute = String(Math.floor(index / 12) % 60).padStart(2, '0');
-    const second = String((index * 7) % 60).padStart(2, '0');
-
-    return {
-      id: serial,
-      time: `09:${minute}:${second}`,
-      level,
-      message: `#${serial} ${messages[index % messages.length]}`
-    };
-  });
-}
-
-const allLogs = generateLogs();
+const API_BASE = '/api';
+const DEFAULT_LOG_LIMIT = 200;
 const LOG_EDGE_THRESHOLD = 24;
+
+const SERVICE_ICON_BY_ID = {
+  autoReply: Activity,
+  welinkCli: ShieldCheck,
+  codeAgent: Bot
+};
+
+const SERVICE_TONE_BY_STATE = {
+  ok: 'ok',
+  warning: 'warn',
+  error: 'error',
+  paused: 'error',
+  unknown: 'warn'
+};
+
+const SERVICE_STATUS_BY_STATE = {
+  ok: '运行中',
+  warning: '需关注',
+  error: '异常',
+  paused: '已暂停',
+  unknown: '未知'
+};
 
 function isLogScrolledToBottom(logWindow) {
   return logWindow.scrollHeight - logWindow.scrollTop - logWindow.clientHeight <= LOG_EDGE_THRESHOLD;
 }
 
+async function requestJson(path, options = {}) {
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.headers ?? {})
+    }
+  });
+
+  if (!response.ok) {
+    let message = `接口请求失败：${response.status}`;
+
+    try {
+      const payload = await response.json();
+      message = payload?.error?.message ?? payload?.message ?? message;
+    } catch {
+      try {
+        message = (await response.text()) || message;
+      } catch {
+        // Keep the status-based message.
+      }
+    }
+
+    throw new Error(message);
+  }
+
+  if (response.status === 204) {
+    return null;
+  }
+
+  return response.json();
+}
+
+function normalizeService(service) {
+  const state = service?.state ?? 'unknown';
+  return {
+    id: service?.id ?? service?.label ?? 'unknown',
+    name: service?.label ?? service?.id ?? '未知服务',
+    status: service?.status ?? SERVICE_STATUS_BY_STATE[state] ?? service?.shortText ?? '未知',
+    shortStatus: service?.shortText ?? SERVICE_STATUS_BY_STATE[state] ?? '未知',
+    detail: service?.detail ?? '',
+    tone: SERVICE_TONE_BY_STATE[state] ?? 'warn',
+    icon: SERVICE_ICON_BY_ID[service?.id] ?? Activity
+  };
+}
+
+function mergeServiceStatuses(currentServices, incomingServices) {
+  const merged = new Map(currentServices.map((service) => [service.id, service]));
+  incomingServices.forEach((service) => merged.set(service.id, service));
+  return Array.from(merged.values());
+}
+
+function normalizeScope(scope) {
+  return {
+    target: scope?.displayName ?? scope?.scopeId ?? '',
+    id: scope?.scopeId ?? '',
+    type: scope?.type ?? (scope?.scopeId?.startsWith('group:') ? 'group' : 'private'),
+    enabled: Boolean(scope?.enabled),
+    skill: scope?.skill ?? ''
+  };
+}
+
+function normalizeConfig(config = {}) {
+  const replyTiming = config.replyTiming ?? {};
+  return {
+    revision: config.revision ?? '',
+    userAccount: config.userAccount ?? '',
+    waitForAway: replyTiming.mode !== 'immediate',
+    awayMinutes: String(replyTiming.awayMinutes ?? ''),
+    defaultSkill: config.defaultSkill ?? '',
+    replySuffix: config.replySuffix ?? '',
+    persistLogs: Boolean(config.persistLogs),
+    llmConfig: config.llm ?? null,
+    effectiveScopes: Array.isArray(config.effectiveScopes)
+      ? config.effectiveScopes.map(normalizeScope)
+      : []
+  };
+}
+
+function formatLogTime(log) {
+  if (log?.time) {
+    return log.time;
+  }
+
+  if (!log?.timestamp) {
+    return '';
+  }
+
+  const parsed = new Date(log.timestamp);
+  if (Number.isNaN(parsed.getTime())) {
+    return '';
+  }
+
+  return parsed.toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  });
+}
+
+function normalizeLog(log) {
+  return {
+    id: log?.id ?? log?.sequence ?? `${log?.timestamp ?? 'log'}-${log?.message ?? ''}`,
+    sequence: log?.sequence ?? null,
+    time: formatLogTime(log),
+    level: String(log?.level ?? 'INFO').toUpperCase(),
+    message: log?.message ?? ''
+  };
+}
+
+function normalizeLogPage(logs = {}) {
+  return {
+    items: Array.isArray(logs.items) ? logs.items.map(normalizeLog) : [],
+    hasMoreBefore: Boolean(logs.hasMoreBefore),
+    beforeCursor: logs.beforeCursor ?? null,
+    latestSequence: logs.latestSequence ?? null,
+    limit: logs.limit ?? DEFAULT_LOG_LIMIT
+  };
+}
+
+function normalizeSkills(skills) {
+  if (!Array.isArray(skills)) {
+    return [];
+  }
+
+  return skills.map((skill) => skill.label ?? skill.id).filter(Boolean);
+}
+
+function buildQuery(params) {
+  const query = new URLSearchParams();
+
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== '') {
+      query.set(key, String(value));
+    }
+  });
+
+  const serialized = query.toString();
+  return serialized ? `?${serialized}` : '';
+}
+
 function App() {
-  const [loadedLogCount, setLoadedLogCount] = useState(200);
-  const [awayMinutes, setAwayMinutes] = useState('5');
-  const [waitForAway, setWaitForAway] = useState(true);
-  const [userAccount, setUserAccount] = useState('E06231');
-  const [defaultSkill, setDefaultSkill] = useState('通用回复 skill');
+  const [revision, setRevision] = useState('');
+  const [llmConfig, setLlmConfig] = useState(null);
+  const [awayMinutes, setAwayMinutes] = useState('');
+  const [waitForAway, setWaitForAway] = useState(false);
+  const [userAccount, setUserAccount] = useState('');
+  const [defaultSkill, setDefaultSkill] = useState('');
   const [replySuffix, setReplySuffix] = useState('');
-  const [persistLogs, setPersistLogs] = useState(true);
-  const [effectiveScopes, setEffectiveScopes] = useState(routeItems);
+  const [persistLogs, setPersistLogs] = useState(false);
+  const [effectiveScopes, setEffectiveScopes] = useState([]);
+  const [serviceStatuses, setServiceStatuses] = useState([]);
+  const [skillOptions, setSkillOptions] = useState([]);
+  const [logPage, setLogPage] = useState(() => normalizeLogPage());
+  const [logQuery, setLogQuery] = useState('');
   const [isAutoReplyPaused, setIsAutoReplyPaused] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [isBootstrapping, setIsBootstrapping] = useState(true);
+  const [errorMessage, setErrorMessage] = useState('');
 
-  const displayedLogs = useMemo(() => {
-    return allLogs.slice(Math.max(allLogs.length - loadedLogCount, 0));
-  }, [loadedLogCount]);
+  const applyConfig = (config) => {
+    const normalizedConfig = normalizeConfig(config);
+    setRevision(normalizedConfig.revision);
+    setUserAccount(normalizedConfig.userAccount);
+    setWaitForAway(normalizedConfig.waitForAway);
+    setAwayMinutes(normalizedConfig.awayMinutes);
+    setDefaultSkill(normalizedConfig.defaultSkill);
+    setReplySuffix(normalizedConfig.replySuffix);
+    setPersistLogs(normalizedConfig.persistLogs);
+    setLlmConfig(normalizedConfig.llmConfig);
+    setEffectiveScopes(normalizedConfig.effectiveScopes);
+  };
 
-  const liveServiceStatuses = useMemo(() => {
-    return serviceStatuses.map((item) => {
-      if (item.name !== '自动回复服务') {
-        return item;
+  const applyRuntime = (runtime, options = {}) => {
+    if (typeof runtime?.autoReplyPaused === 'boolean') {
+      setIsAutoReplyPaused(runtime.autoReplyPaused);
+    }
+
+    if (Array.isArray(runtime?.services)) {
+      const nextServices = runtime.services.map(normalizeService);
+      setServiceStatuses((currentServices) =>
+        options.merge ? mergeServiceStatuses(currentServices, nextServices) : nextServices
+      );
+    }
+  };
+
+  const loadLogs = async ({ before, query = logQuery } = {}) => {
+    const payload = await requestJson(
+      `/logs${buildQuery({ limit: DEFAULT_LOG_LIMIT, before, query })}`
+    );
+    const nextPage = normalizeLogPage(payload);
+
+    setLogPage((currentPage) => {
+      if (before) {
+        return {
+          ...nextPage,
+          items: [...nextPage.items, ...currentPage.items],
+          latestSequence: currentPage.latestSequence ?? nextPage.latestSequence
+        };
       }
 
-      return {
-        ...item,
-        status: isAutoReplyPaused ? '已暂停' : '运行中',
-        shortStatus: isAutoReplyPaused ? '暂停' : '运行',
-        detail: isAutoReplyPaused ? '自动回复已暂停，轮询仍保持就绪' : item.detail,
-        tone: isAutoReplyPaused ? 'error' : 'ok'
-      };
+      return nextPage;
     });
-  }, [isAutoReplyPaused]);
 
-  const loadOlderLogs = () => {
-    setLoadedLogCount((count) => Math.min(count + 200, allLogs.length));
+    return nextPage;
   };
 
-  const updateAwayMinutes = (event) => {
-    setAwayMinutes(event.target.value);
-    setDirty(true);
-  };
+  useEffect(() => {
+    let cancelled = false;
 
-  const updateReplyTimingMode = (shouldWaitForAway) => {
-    setWaitForAway(shouldWaitForAway);
-    setDirty(true);
-  };
+    async function bootstrap() {
+      try {
+        setIsBootstrapping(true);
+        setErrorMessage('');
+        const payload = await requestJson('/console/bootstrap');
 
-  const updateUserAccount = (event) => {
-    setUserAccount(event.target.value);
-    setDirty(true);
-  };
+        if (cancelled) {
+          return;
+        }
+
+        applyConfig(payload?.config);
+        applyRuntime(payload?.runtime);
+        setSkillOptions(normalizeSkills(payload?.skills));
+        setLogPage(normalizeLogPage(payload?.logs));
+        setDirty(false);
+      } catch (error) {
+        if (!cancelled) {
+          setErrorMessage(error.message || '加载管理台数据失败');
+        }
+      } finally {
+        if (!cancelled) {
+          setIsBootstrapping(false);
+        }
+      }
+    }
+
+    bootstrap();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isBootstrapping || logPage.latestSequence == null || typeof EventSource === 'undefined') {
+      return undefined;
+    }
+
+    const events = new EventSource(
+      `${API_BASE}/logs/stream${buildQuery({ afterSequence: logPage.latestSequence })}`
+    );
+
+    events.addEventListener('log.created', (event) => {
+      const log = normalizeLog(JSON.parse(event.data));
+      setLogPage((currentPage) => ({
+        ...currentPage,
+        items: [...currentPage.items, log].slice(-DEFAULT_LOG_LIMIT),
+        latestSequence: log.sequence ?? currentPage.latestSequence
+      }));
+    });
+
+    events.addEventListener('runtime.changed', (event) => {
+      applyRuntime(JSON.parse(event.data), { merge: true });
+    });
+
+    events.addEventListener('config.changed', async () => {
+      try {
+        const payload = await requestJson('/config');
+        applyConfig(payload?.config ?? payload);
+        setDirty(false);
+      } catch (error) {
+        setErrorMessage(error.message || '刷新配置失败');
+      }
+    });
+
+    events.onerror = () => {
+      events.close();
+    };
+
+    return () => {
+      events.close();
+    };
+  }, [isBootstrapping]);
 
   const updateDefaultSkill = (event) => {
     setDefaultSkill(event.target.value);
@@ -168,6 +354,94 @@ function App() {
     setDirty(true);
   };
 
+  const updateAwayMinutes = (event) => {
+    setAwayMinutes(event.target.value);
+    setDirty(true);
+  };
+
+  const updateReplyTimingMode = (shouldWaitForAway) => {
+    setWaitForAway(shouldWaitForAway);
+    setDirty(true);
+  };
+
+  const updateUserAccount = (event) => {
+    setUserAccount(event.target.value);
+    setDirty(true);
+  };
+
+  const toggleAutoReplyPaused = async () => {
+    const nextPaused = !isAutoReplyPaused;
+
+    try {
+      setErrorMessage('');
+      const payload = await requestJson('/runtime/auto-reply', {
+        method: 'PUT',
+        body: JSON.stringify({ paused: nextPaused })
+      });
+      applyRuntime(payload, { merge: true });
+    } catch (error) {
+      setErrorMessage(error.message || '切换自动回复状态失败');
+    }
+  };
+
+  const saveConfig = async () => {
+    try {
+      setErrorMessage('');
+      const payload = await requestJson('/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          revision,
+          userAccount,
+          replyTiming: {
+            mode: waitForAway ? 'away' : 'immediate',
+            awayMinutes: Number(awayMinutes)
+          },
+          defaultSkill,
+          replySuffix,
+          persistLogs,
+          llm: llmConfig,
+          effectiveScopes: effectiveScopes.map((item) => ({
+            scopeId: item.id,
+            type: item.type,
+            displayName: item.target,
+            enabled: item.enabled,
+            skill: item.skill
+          }))
+        })
+      });
+
+      applyConfig(payload?.config ?? payload);
+      setDirty(false);
+    } catch (error) {
+      setErrorMessage(error.message || '保存配置失败');
+    }
+  };
+
+  const loadOlderLogs = async () => {
+    if (!logPage.hasMoreBefore || !logPage.beforeCursor) {
+      return;
+    }
+
+    try {
+      setErrorMessage('');
+      await loadLogs({ before: logPage.beforeCursor });
+    } catch (error) {
+      setErrorMessage(error.message || '加载更早日志失败');
+    }
+  };
+
+  const updateLogQuery = async (event) => {
+    const nextQuery = event.target.value;
+    setLogQuery(nextQuery);
+
+    try {
+      setErrorMessage('');
+      await loadLogs({ query: nextQuery });
+    } catch (error) {
+      setErrorMessage(error.message || '搜索日志失败');
+    }
+  };
+
   return (
     <div className="app-shell" data-testid="app-shell" data-theme="moss-control">
       <header className="topbar" data-testid="topbar">
@@ -176,7 +450,8 @@ function App() {
           type="button"
           aria-label={isAutoReplyPaused ? '启动自动回复' : '暂停自动回复'}
           aria-pressed={isAutoReplyPaused}
-          onClick={() => setIsAutoReplyPaused((paused) => !paused)}
+          onClick={toggleAutoReplyPaused}
+          disabled={isBootstrapping}
         >
           <span className="brand-mark" aria-hidden="true" />
           <strong>数字生命</strong>
@@ -188,18 +463,27 @@ function App() {
 
         <section className="top-status" aria-label="数字生命运行态" data-density="compact">
           <div className="service-items">
-            {liveServiceStatuses.map((item) => (
-              <StatusCard key={item.name} item={item} />
+            {serviceStatuses.map((item) => (
+              <StatusCard key={item.id} item={item} />
             ))}
           </div>
         </section>
       </header>
 
+      {errorMessage && (
+        <div className="error-banner" role="alert">
+          {errorMessage}
+        </div>
+      )}
+
       <OperationsPage
-        displayedLogs={displayedLogs}
-        hasOlderLogs={loadedLogCount < allLogs.length}
-        loadedLogCount={loadedLogCount}
+        displayedLogs={logPage.items}
+        hasOlderLogs={logPage.hasMoreBefore}
+        loadedLogCount={logPage.items.length}
         loadOlderLogs={loadOlderLogs}
+        logQuery={logQuery}
+        updateLogQuery={updateLogQuery}
+        isBootstrapping={isBootstrapping}
         dirty={dirty}
         userAccount={userAccount}
         waitForAway={waitForAway}
@@ -208,6 +492,7 @@ function App() {
         replySuffix={replySuffix}
         persistLogs={persistLogs}
         effectiveScopes={effectiveScopes}
+        skillOptions={skillOptions}
         updateUserAccount={updateUserAccount}
         updateReplyTimingMode={updateReplyTimingMode}
         updateAwayMinutes={updateAwayMinutes}
@@ -216,7 +501,7 @@ function App() {
         togglePersistLogs={togglePersistLogs}
         toggleEffectiveScope={toggleEffectiveScope}
         updateScopeSkill={updateScopeSkill}
-        markSaved={() => setDirty(false)}
+        markSaved={saveConfig}
       />
     </div>
   );
@@ -227,6 +512,9 @@ function OperationsPage({
   hasOlderLogs,
   loadedLogCount,
   loadOlderLogs,
+  logQuery,
+  updateLogQuery,
+  isBootstrapping,
   dirty,
   userAccount,
   waitForAway,
@@ -235,6 +523,7 @@ function OperationsPage({
   replySuffix,
   persistLogs,
   effectiveScopes,
+  skillOptions,
   updateUserAccount,
   updateReplyTimingMode,
   updateAwayMinutes,
@@ -250,7 +539,7 @@ function OperationsPage({
   const preservingScrollRef = useRef(false);
   const [isLogAutoScrollPaused, setIsLogAutoScrollPaused] = useState(false);
 
-  const requestOlderLogs = () => {
+  const requestOlderLogs = async () => {
     if (!hasOlderLogs || preservingScrollRef.current) {
       return;
     }
@@ -261,7 +550,11 @@ function OperationsPage({
     }
 
     preservingScrollRef.current = true;
-    loadOlderLogs();
+    try {
+      await loadOlderLogs();
+    } catch {
+      preservingScrollRef.current = false;
+    }
   };
 
   useEffect(() => {
@@ -309,9 +602,13 @@ function OperationsPage({
           <div className="log-toolbar">
             <label className="search-box">
               <Search size={15} />
-              <input placeholder="搜索日志关键字、groupId、traceId" />
+              <input
+                value={logQuery}
+                onChange={updateLogQuery}
+                placeholder="搜索日志关键字、groupId、traceId"
+              />
             </label>
-            <button type="button" onClick={requestOlderLogs} disabled={!hasOlderLogs}>
+            <button type="button" onClick={requestOlderLogs} disabled={!hasOlderLogs || isBootstrapping}>
               <ChevronUp size={15} /> 加载更早日志
             </button>
           </div>
@@ -346,6 +643,7 @@ function OperationsPage({
           replySuffix={replySuffix}
           persistLogs={persistLogs}
           effectiveScopes={effectiveScopes}
+          skillOptions={skillOptions}
           updateUserAccount={updateUserAccount}
           updateReplyTimingMode={updateReplyTimingMode}
           updateAwayMinutes={updateAwayMinutes}
@@ -397,6 +695,7 @@ function ConfigPane({
   replySuffix,
   persistLogs,
   effectiveScopes,
+  skillOptions,
   updateUserAccount,
   updateReplyTimingMode,
   updateAwayMinutes,

@@ -1,11 +1,289 @@
 import { readFileSync } from 'node:fs';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import App from './App.jsx';
 
+const runtimeServices = [
+  {
+    id: 'autoReply',
+    label: '自动回复服务',
+    state: 'ok',
+    shortText: '运行',
+    detail: '轮询正常，最近一次同步在刚刚'
+  },
+  {
+    id: 'welinkCli',
+    label: 'WeLinkCLI',
+    state: 'warning',
+    shortText: '认证',
+    detail: '认证有效，建议过期前更新授权'
+  },
+  {
+    id: 'codeAgent',
+    label: 'CodeAgent',
+    state: 'ok',
+    shortText: '正常',
+    detail: '最近一次 skill 调用成功'
+  }
+];
+
+const baseConfig = {
+  revision: 'cfg_00042',
+  userAccount: 'E06231',
+  replyTiming: {
+    mode: 'away',
+    awayMinutes: 5
+  },
+  defaultSkill: '通用回复 skill',
+  replySuffix: '',
+  persistLogs: true,
+  llm: {
+    provider: 'openai-compatible',
+    model: 'gpt-4.1-mini',
+    baseUrl: 'https://llm.example.internal/v1',
+    temperature: 0.2,
+    maxTokens: 2048,
+    timeoutMs: 60000,
+    apiKeyRef: 'secret:digital-life-llm'
+  },
+  effectiveScopes: [
+    {
+      scopeId: 'group:9283771',
+      type: 'group',
+      displayName: '产品推进群',
+      enabled: true,
+      skill: '项目推进 skill'
+    },
+    {
+      scopeId: 'private:E10428',
+      type: 'private',
+      displayName: '王明',
+      enabled: true,
+      skill: '客户跟进 skill'
+    },
+    {
+      scopeId: 'group:8821006',
+      type: 'group',
+      displayName: '客户问题群',
+      enabled: true,
+      skill: ''
+    },
+    {
+      scopeId: 'private:E08319',
+      type: 'private',
+      displayName: '赵同学',
+      enabled: false,
+      skill: ''
+    },
+    {
+      scopeId: 'group:7710293',
+      type: 'group',
+      displayName: '研发协作群',
+      enabled: true,
+      skill: '技术澄清 skill'
+    }
+  ]
+};
+
+const skillItems = [
+  { id: '通用回复 skill', label: '通用回复 skill', source: 'local' },
+  { id: '项目推进 skill', label: '项目推进 skill', source: 'local' },
+  { id: '客户跟进 skill', label: '客户跟进 skill', source: 'local' },
+  { id: '技术澄清 skill', label: '技术澄清 skill', source: 'local' }
+];
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function makeLogs(startSequence, count) {
+  const levels = ['INFO', 'SUCCESS', 'INFO', 'WARN', 'INFO', 'SUCCESS', 'ERROR'];
+  const messages = [
+    'fetched new messages for group:9283771',
+    'packed recent messages and memory items',
+    'skill 项目推进 returned draft',
+    'pricing and schedule phrase detected, draft requires approval',
+    'draft stored for private:E08319, not sent',
+    'sent reply to group:9283771',
+    'memory lookup timeout, retry scheduled'
+  ];
+
+  return Array.from({ length: count }, (_, index) => {
+    const sequence = startSequence + index;
+    return {
+      id: `log_${sequence}`,
+      sequence,
+      timestamp: `2026-07-05T17:${String(Math.floor(index / 12) % 60).padStart(2, '0')}:${String(
+        (index * 7) % 60
+      ).padStart(2, '0')}.000Z`,
+      level: levels[index % levels.length],
+      message: `#${sequence} ${messages[index % messages.length]}`,
+      source: 'poller',
+      scopeId: 'group:9283771',
+      traceId: `trace_${sequence}`
+    };
+  });
+}
+
+function logPage(items, overrides = {}) {
+  return {
+    items,
+    limit: 200,
+    hasMoreBefore: false,
+    beforeCursor: null,
+    latestSequence: items.at(-1)?.sequence ?? null,
+    ...overrides
+  };
+}
+
+function createJsonResponse(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => clone(body),
+    text: async () => JSON.stringify(body)
+  };
+}
+
+function installFetchMock() {
+  let currentConfig = clone(baseConfig);
+  const latestLogs = logPage(makeLogs(321, 200), {
+    hasMoreBefore: true,
+    beforeCursor: 'seq:321',
+    latestSequence: 520
+  });
+  const olderLogs = logPage(makeLogs(121, 200), {
+    hasMoreBefore: true,
+    beforeCursor: 'seq:121',
+    latestSequence: 320
+  });
+  const searchLogs = logPage([
+    {
+      id: 'log_900',
+      sequence: 900,
+      timestamp: '2026-07-05T17:50:00.000Z',
+      level: 'ERROR',
+      message: '#900 memory lookup timeout, retry scheduled',
+      source: 'memory',
+      scopeId: 'group:9283771',
+      traceId: 'trace_900'
+    }
+  ]);
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input, options = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url, 'http://localhost');
+      const method = options.method ?? 'GET';
+
+      if (url.pathname === '/api/console/bootstrap' && method === 'GET') {
+        return createJsonResponse({
+          serverTime: '2026-07-05T17:12:23.381Z',
+          config: currentConfig,
+          runtime: {
+            autoReplyPaused: false,
+            services: runtimeServices
+          },
+          skills: skillItems,
+          logs: latestLogs
+        });
+      }
+
+      if (url.pathname === '/api/logs' && method === 'GET') {
+        if (url.searchParams.get('query')) {
+          return createJsonResponse(searchLogs);
+        }
+
+        if (url.searchParams.get('before') === 'seq:321') {
+          return createJsonResponse(olderLogs);
+        }
+
+        return createJsonResponse(latestLogs);
+      }
+
+      if (url.pathname === '/api/runtime/auto-reply' && method === 'PUT') {
+        const body = JSON.parse(options.body);
+        return createJsonResponse({
+          autoReplyPaused: body.paused,
+          services: [
+            {
+              id: 'autoReply',
+              label: '自动回复服务',
+              state: body.paused ? 'paused' : 'ok',
+              shortText: body.paused ? '暂停' : '运行',
+              detail: body.paused ? '自动回复已暂停，轮询仍保持就绪' : '轮询正常，最近一次同步在刚刚'
+            }
+          ]
+        });
+      }
+
+      if (url.pathname === '/api/config' && method === 'GET') {
+        return createJsonResponse({ config: currentConfig });
+      }
+
+      if (url.pathname === '/api/config' && method === 'PUT') {
+        const body = JSON.parse(options.body);
+        currentConfig = {
+          ...currentConfig,
+          ...body,
+          replyTiming: body.replyTiming ?? currentConfig.replyTiming,
+          llm: body.llm ?? currentConfig.llm,
+          effectiveScopes: body.effectiveScopes ?? currentConfig.effectiveScopes,
+          revision: 'cfg_00043'
+        };
+        return createJsonResponse({ config: currentConfig });
+      }
+
+      throw new Error(`Unhandled fetch: ${method} ${url.pathname}${url.search}`);
+    })
+  );
+
+  vi.stubGlobal('EventSource', undefined);
+}
+
+function getFetchCalls(pathname, method = 'GET') {
+  return globalThis.fetch.mock.calls.filter(([input, options = {}]) => {
+    const url = new URL(typeof input === 'string' ? input : input.url, 'http://localhost');
+    return url.pathname === pathname && (options.method ?? 'GET') === method;
+  });
+}
+
+async function renderLoaded() {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByText('产品推进群');
+  return user;
+}
+
 describe('AutoReplyConsole', () => {
-  test('shows the operations page with service status, config pane, and a 200-log window', () => {
-    render(<App />);
+  const versionedApiPrefix = ['/api', 'v1'].join('/');
+
+  beforeEach(() => {
+    installFetchMock();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  test('uses unversioned API contract paths in code and SDD', async () => {
+    await renderLoaded();
+
+    expect(getFetchCalls('/api/console/bootstrap')).toHaveLength(1);
+    expect(globalThis.fetch.mock.calls.every(([input]) => !String(input).includes(versionedApiPrefix))).toBe(true);
+
+    const appSource = readFileSync(`${process.cwd()}/src/App.jsx`, 'utf8');
+    const sdd = readFileSync(`${process.cwd()}/docs/auto-reply-console-sdd.md`, 'utf8');
+    expect(appSource).toContain("const API_BASE = '/api';");
+    expect(appSource).not.toContain(versionedApiPrefix);
+    expect(sdd).toContain('GET /api/console/bootstrap');
+    expect(sdd).not.toContain(versionedApiPrefix);
+  });
+
+  test('shows the operations page with service status, config pane, and a 200-log window', async () => {
+    await renderLoaded();
 
     expect(screen.getByTestId('app-shell')).toHaveAttribute('data-theme', 'moss-control');
     expect(screen.queryByRole('heading', { name: '运行台' })).not.toBeInTheDocument();
@@ -19,10 +297,7 @@ describe('AutoReplyConsole', () => {
     expect(screen.queryByRole('button', { name: '运行台' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '配置台' })).not.toBeInTheDocument();
     const topStatus = within(screen.getByTestId('topbar')).getByLabelText('数字生命运行态');
-    expect(topStatus).toHaveAttribute(
-      'data-density',
-      'compact'
-    );
+    expect(topStatus).toHaveAttribute('data-density', 'compact');
     expect(within(screen.getByTestId('ops-workbench')).queryByLabelText('数字生命运行态')).not.toBeInTheDocument();
     expect(within(topStatus).queryByText('默认工作区')).not.toBeInTheDocument();
     expect(within(topStatus).getByText('自动回复服务')).toBeInTheDocument();
@@ -32,8 +307,8 @@ describe('AutoReplyConsole', () => {
     expect(within(topStatus).getByText('CodeAgent')).toBeInTheDocument();
     expect(within(topStatus).getByText('正常')).toBeInTheDocument();
     expect(within(topStatus).getByLabelText('自动回复服务：运行中')).toBeInTheDocument();
-    expect(within(topStatus).getByLabelText('WeLinkCLI：已认证')).toBeInTheDocument();
-    expect(within(topStatus).getByLabelText('CodeAgent：连接正常')).toBeInTheDocument();
+    expect(within(topStatus).getByLabelText('WeLinkCLI：需关注')).toBeInTheDocument();
+    expect(within(topStatus).getByLabelText('CodeAgent：运行中')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '导入配置' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '导出配置' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '暂停滚动' })).not.toBeInTheDocument();
@@ -71,27 +346,37 @@ describe('AutoReplyConsole', () => {
     expect(screen.queryByPlaceholderText(/source/)).not.toBeInTheDocument();
   });
 
-  test('uses the brand control to pause and resume automatic replies', async () => {
-    const user = userEvent.setup();
-    render(<App />);
+  test('uses the brand control to pause and resume automatic replies through the runtime API', async () => {
+    const user = await renderLoaded();
 
     const pauseControl = screen.getByRole('button', { name: '暂停自动回复' });
     expect(pauseControl).toHaveClass('brand-control');
 
     await user.click(pauseControl);
 
-    const startControl = screen.getByRole('button', { name: '启动自动回复' });
-    expect(startControl).toHaveAttribute('aria-pressed', 'true');
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '启动自动回复' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
     const topStatus = within(screen.getByTestId('topbar')).getByLabelText('数字生命运行态');
     expect(within(topStatus).getByText('暂停')).toBeInTheDocument();
+    expect(within(topStatus).getByText('WeLinkCLI')).toBeInTheDocument();
+    expect(within(topStatus).getByText('CodeAgent')).toBeInTheDocument();
     expect(within(topStatus).getByLabelText('自动回复服务：已暂停')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '暂停自动回复' })).not.toBeInTheDocument();
 
-    await user.click(startControl);
+    await user.click(screen.getByRole('button', { name: '启动自动回复' }));
 
-    expect(screen.getByRole('button', { name: '暂停自动回复' })).toHaveAttribute('aria-pressed', 'false');
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '暂停自动回复' })).toHaveAttribute('aria-pressed', 'false');
+    });
     expect(within(topStatus).getByText('运行')).toBeInTheDocument();
     expect(within(topStatus).getByLabelText('自动回复服务：运行中')).toBeInTheDocument();
+
+    const runtimeCalls = getFetchCalls('/api/runtime/auto-reply', 'PUT');
+    expect(runtimeCalls).toHaveLength(2);
+    expect(JSON.parse(runtimeCalls[0][1].body)).toEqual({ paused: true });
+    expect(JSON.parse(runtimeCalls[1][1].body)).toEqual({ paused: false });
   });
 
   test('renders log rows without divider lines between entries', () => {
@@ -144,7 +429,7 @@ describe('AutoReplyConsole', () => {
   });
 
   test('pauses log following when the user scrolls away from the bottom and resumes at the bottom', async () => {
-    render(<App />);
+    await renderLoaded();
 
     const logWindow = screen.getByTestId('log-window');
     Object.defineProperty(logWindow, 'scrollHeight', {
@@ -178,18 +463,36 @@ describe('AutoReplyConsole', () => {
   });
 
   test('loads older logs when requested without dropping the current log window', async () => {
-    const user = userEvent.setup();
-    render(<App />);
+    const user = await renderLoaded();
 
     await user.click(screen.getByRole('button', { name: '加载更早日志' }));
 
-    expect(screen.getByTestId('log-window-summary')).toHaveTextContent('已加载 400 条');
+    await waitFor(() => {
+      expect(screen.getByTestId('log-window-summary')).toHaveTextContent('已加载 400 条');
+    });
     expect(screen.getAllByTestId('log-row')).toHaveLength(400);
     expect(screen.getByText(/#181/)).toBeInTheDocument();
+
+    const logCalls = getFetchCalls('/api/logs');
+    expect(logCalls.some(([input]) => String(input).includes('before=seq%3A321'))).toBe(true);
+  });
+
+  test('searches logs through the logs API', async () => {
+    const user = await renderLoaded();
+
+    await user.type(screen.getByPlaceholderText('搜索日志关键字、groupId、traceId'), 'timeout');
+
+    await waitFor(() => {
+      expect(screen.getByText(/#900 memory lookup timeout/)).toBeInTheDocument();
+    });
+
+    const logSearchCalls = getFetchCalls('/api/logs').filter(([input]) => String(input).includes('query='));
+    expect(logSearchCalls.at(-1)[0]).toContain('query=timeout');
+    expect(screen.getAllByTestId('log-row')).toHaveLength(1);
   });
 
   test('loads older logs automatically when the log window scrolls to the top', async () => {
-    render(<App />);
+    await renderLoaded();
 
     const logWindow = screen.getByTestId('log-window');
     Object.defineProperty(logWindow, 'scrollHeight', {
@@ -211,8 +514,8 @@ describe('AutoReplyConsole', () => {
     expect(screen.getByText(/#181/)).toBeInTheDocument();
   });
 
-  test('embeds configuration in the operations screen instead of a separate config page', () => {
-    render(<App />);
+  test('embeds configuration in the operations screen instead of a separate config page', async () => {
+    await renderLoaded();
 
     expect(screen.getByTestId('config-workbench')).toHaveAttribute('data-layout', 'side-pane');
     expect(screen.getByLabelText('配置状态')).toBeInTheDocument();
@@ -222,9 +525,8 @@ describe('AutoReplyConsole', () => {
     expect(screen.queryByLabelText('关注会话筛选')).not.toBeInTheDocument();
   });
 
-  test('edits key config fields from the side config pane', async () => {
-    const user = userEvent.setup();
-    render(<App />);
+  test('edits key config fields from the side config pane and saves through the config API', async () => {
+    const user = await renderLoaded();
 
     expect(screen.getByTestId('config-workbench')).toHaveAttribute('data-layout', 'side-pane');
     expect(screen.getByLabelText('配置状态')).toBeInTheDocument();
@@ -266,11 +568,31 @@ describe('AutoReplyConsole', () => {
     expect(defaultSkillInput).toHaveValue('报价审批 skill');
     expect(replySuffixInput).toHaveValue(' -- 数字生命');
     expect(persistLogsSwitch).toHaveAttribute('aria-checked', 'false');
+
+    await user.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(getFetchCalls('/api/config', 'PUT')).toHaveLength(1);
+    });
+    const saveBody = JSON.parse(getFetchCalls('/api/config', 'PUT')[0][1].body);
+    expect(saveBody).toMatchObject({
+      revision: 'cfg_00042',
+      userAccount: 'E06231',
+      replyTiming: {
+        mode: 'away',
+        awayMinutes: 8
+      },
+      defaultSkill: '报价审批 skill',
+      replySuffix: ' -- 数字生命',
+      persistLogs: false
+    });
+    await waitFor(() => {
+      expect(screen.getByText('已保存')).toBeInTheDocument();
+    });
   });
 
   test('configures enabled conversations and the default fallback skill', async () => {
-    const user = userEvent.setup();
-    render(<App />);
+    const user = await renderLoaded();
 
     expect(screen.getByLabelText('默认使用的 skill')).toHaveValue('通用回复 skill');
 
